@@ -1,140 +1,195 @@
-# Undervisited Radar — rank the next Roblox breakout.
-#
-# Reads one snapshot JSON from /input/<id>.in and writes a ranked shortlist of
-# at most 10 game ids to /output/<id>.out: the games under 25,000 total visits
-# this program expects to pass 100,000 visits within 30 days.
-#
-# How it decides: a gradient-boosted tree ensemble (200 trees, depth 4) fitted
-# on the 12 public practice snapshots, shipped as model.json beside this file.
-# Each eligible game is scored with 16 features drawn from its record — recent
-# visit level, growth slope and its consistency, favorites share, session
-# length, age, spike shape — and the ensemble estimates its chance of breaking
-# out. The shortlist length follows the expected number of breakouts in the
-# snapshot (the sum of the chances, rounded, at most 10). One exception: when
-# the whole platform is drifting down (the totals of the last 3 days against
-# the first 3, overall and among games at least 60 days old), the week is one
-# of the dead weeks in which nothing breaks out, and the answer is empty.
-#
-# Pure Python 3.13 standard library, deterministic, no network, no randomness.
+"""Undervisited Radar: rank the games likeliest to break out next.
+
+Reads each snapshot in /input/<id>.in, scores every eligible game
+(visits < 25,000) with a gradient-boosted model shipped as model.json,
+and writes a ranked list of at most 10 ids to /output/<id>.out.
+
+Pure Python 3.13 standard library. Deterministic: no randomness, no
+clock, ties broken by game id.
+"""
 
 import json
 import math
 import os
-import sys
-from bisect import bisect_left
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-with open(os.path.join(HERE, 'model.json'), 'r', encoding='utf-8') as fh:
-    MODEL = json.load(fh)
+ELIGIBLE_MAX_VISITS = 25000
+BREAKOUT_TARGET = 100000
+MAX_PICKS = 10
+
+# A week where nothing breaks out shows the whole platform sagging:
+# established games and old games both pull less traffic in their last
+# three days than in their first three.  On the twelve practice weeks
+# the nothing-weeks sit at est_drift <= 0.89 and old_drift <= 0.94,
+# while every breakout week has est_drift >= 0.98 and old_drift >= 1.07.
+NOTHING_MIN_GAMES = 50
+NOTHING_EST_DRIFT = 0.93
+NOTHING_OLD_DRIFT = 1.00
 
 
-def _median(values):
-    s = sorted(values)
-    n = len(s)
-    mid = n // 2
-    if n % 2:
-        return s[mid]
-    return (s[mid - 1] + s[mid]) / 2.0
+def _mean(xs):
+    return sum(xs) / len(xs) if xs else 0.0
 
 
-def _log_slope(values):
-    # Least-squares slope of log(v + 1) against the day index.
-    ys = [math.log(v + 1.0) for v in values]
-    m = len(ys)
-    if m < 2:
+def _lin_slope(xs):
+    """Least-squares slope of xs against its own index."""
+    n = len(xs)
+    if n < 2:
         return 0.0
-    xm = (m - 1) / 2.0
-    ym = sum(ys) / m
-    sxx = sum((x - xm) ** 2 for x in range(m))
-    if sxx == 0:
+    mx = (n - 1) / 2.0
+    my = _mean(xs)
+    num = sum((i - mx) * (x - my) for i, x in enumerate(xs))
+    den = sum((i - mx) ** 2 for i in range(n))
+    return num / den if den else 0.0
+
+
+def _trend_corr(xs):
+    """Pearson correlation of xs against its own index."""
+    n = len(xs)
+    if n < 3:
         return 0.0
-    return sum((x - xm) * (y - ym) for x, y in enumerate(ys)) / sxx
+    mx = (n - 1) / 2.0
+    my = _mean(xs)
+    sxy = sum((i - mx) * (x - my) for i, x in enumerate(xs))
+    sxx = sum((i - mx) ** 2 for i in range(n))
+    syy = sum((x - my) ** 2 for x in xs)
+    if sxx <= 0 or syy <= 0:
+        return 0.0
+    return sxy / math.sqrt(sxx * syy)
+
+
+def _std(xs):
+    n = len(xs)
+    if n < 2:
+        return 0.0
+    m = _mean(xs)
+    return math.sqrt(sum((x - m) ** 2 for x in xs) / n)
 
 
 def game_features(g):
-    d = [float(v) for v in g['daily_visits']]
-    n = len(d)
-    last3 = sum(d[-3:]) / 3.0
-    last7 = sum(d[-7:]) / min(7, n)
-    prev3 = sum(d[-6:-3]) / 3.0 if n >= 6 else 1.0
-    tail = d[-10:]
-    slope = _log_slope(tail)
-    inc = sum(1 for a, b in zip(tail, tail[1:]) if b > a)
-    frac_inc = inc / max(len(tail) - 1, 1)
-    favr = g['favorites'] / max(g['visits'], 1)
-    sess = float(g['avg_session_min'])
-    spike = min(d[-1] / (_median(d[:-1]) + 1.0), 50.0) if n > 1 else 1.0
-    nz = sum(1 for v in d if v > 0)
+    """Sixteen numeric features describing one game's snapshot record."""
+    d = g["daily_visits"]
+    m = len(d)
+    v = g["visits"]
+    fav = g["favorites"]
+    sess = g["avg_session_min"]
+    age = g["days_since_release"]
+
+    lg = [math.log1p(x) for x in d]
+    last3 = d[-3:] if m >= 3 else d
+    first3 = d[:3]
+    mean_last3 = _mean(last3)
+    mean_first3 = _mean(first3)
+    if m >= 7:
+        mean_first7 = _mean(d[:7])
+        mean_last7 = _mean(d[-7:])
+    else:
+        mean_first7 = mean_first3
+        mean_last7 = mean_last3
+    total_daily = sum(d)
+    peak = max(d) if m else 0
+    need_daily = max(BREAKOUT_TARGET - v, 0) / 30.0
+    half = m // 2
+
     return [
-        math.log(last3 + 1.0),
-        math.log(last7 + 1.0),
-        slope,
-        frac_inc,
-        favr * 100.0,
-        sess,
-        sess * favr * 100.0,
-        math.log(g['days_since_release']),
-        math.log(g['visits'] + 1.0),
-        math.log(spike),
-        max(d) / max(sum(d), 1.0),
-        math.log(last3 / (prev3 + 1.0) + 1.0),
-        float(nz),
-        last3 / max((100000 - g['visits']) / 30.0, 1.0),
-        _log_slope(d[-5:]),
-        sum(d[-3:]) / max(sum(d), 1.0),
+        math.log1p(mean_last3),                                    # recent level
+        math.log1p(d[-1] if m else 0),                             # last day level
+        _lin_slope(lg),                                            # growth slope
+        _trend_corr(lg),                                           # growth consistency
+        math.log((mean_last3 + 1.0) / (mean_first3 + 1.0)),        # recent vs first days
+        fav / max(v, 1),                                           # favorites rate
+        sess,                                                      # session length
+        math.log1p(age),                                           # age
+        math.log1p(v),                                             # total visits
+        math.log((need_daily + 1.0) / (mean_last3 + 1.0)),         # needed vs current pace
+        (d[-1] / peak) if peak > 0 else 0.0,                       # spike still at peak?
+        math.log((mean_last7 + 1.0) / (mean_first7 + 1.0)),        # last week vs first week
+        _std([lg[i + 1] - lg[i] for i in range(m - 1)]),           # day-to-day volatility
+        (sum(1 for x in d if x > 0) / m) if m else 0.0,            # active-day share
+        (sum(last3) / total_daily) if total_daily > 0 else 0.0,    # recency concentration
+        (_lin_slope(lg[half:]) - _lin_slope(lg[:half])) if m >= 6 else 0.0,  # acceleration
     ]
 
 
-def breakout_chance(features):
-    edges = MODEL['edges']
-    binned = [bisect_left(edges[j], features[j]) for j in range(len(features))]
-    total = MODEL['f0']
-    for tree in MODEL['trees']:
-        node = tree
-        while 'v' not in node:
-            node = node['l'] if binned[node['f']] <= node['t'] else node['r']
-        total += MODEL['lr'] * node['v']
-    return 1.0 / (1.0 + math.exp(-total))
+def _drift_ratio(games):
+    first = sum(sum(g["daily_visits"][:3]) for g in games)
+    last = sum(sum(g["daily_visits"][-3:]) for g in games)
+    return (last / first) if first > 0 else None
 
 
-def _drift(games):
-    first = sum(sum(g['daily_visits'][:3]) for g in games)
-    last = sum(sum(g['daily_visits'][-3:]) for g in games)
-    return last / max(first, 1)
+def is_nothing_week(games):
+    """True when the platform-wide sag says no game will break out."""
+    if len(games) < NOTHING_MIN_GAMES:
+        return False
+    est = [g for g in games if g["visits"] >= ELIGIBLE_MAX_VISITS]
+    old = [g for g in games if g["days_since_release"] >= 60]
+    if len(est) < 20 or len(old) < 20:
+        return False
+    est_drift = _drift_ratio(est)
+    old_drift = _drift_ratio(old)
+    if est_drift is None or old_drift is None:
+        return False
+    return est_drift < NOTHING_EST_DRIFT and old_drift < NOTHING_OLD_DRIFT
 
 
-def rank_snapshot(snapshot):
-    games = snapshot['games']
-    drift_all = _drift(games)
-    old = [g for g in games if g['days_since_release'] >= 60]
-    drift_old = _drift(old) if old else 1.0
-    if drift_all < 1.08 and drift_old < 1.01:
+def _sigmoid(s):
+    if s >= 0:
+        return 1.0 / (1.0 + math.exp(-s))
+    e = math.exp(s)
+    return e / (1.0 + e)
+
+
+def predict_proba(feats, model):
+    """Sum the leaf values of every boosted tree, then squash."""
+    s = model["init"]
+    lr = model["lr"]
+    for tree in model["trees"]:
+        feat = tree["f"]
+        thr = tree["t"]
+        left = tree["l"]
+        right = tree["r"]
+        val = tree["v"]
+        node = 0
+        while feat[node] >= 0:
+            node = left[node] if feats[feat[node]] <= thr[node] else right[node]
+        s += lr * val[node]
+    return _sigmoid(s)
+
+
+def rank_games(games, model):
+    if is_nothing_week(games):
         return []
     scored = []
     for g in games:
-        if g['visits'] >= 25000:
-            continue
-        scored.append((breakout_chance(game_features(g)), g['id']))
-    scored.sort(reverse=True)
+        if g["visits"] < ELIGIBLE_MAX_VISITS:
+            p = predict_proba(game_features(g), model)
+            scored.append((p, g["id"]))
+    scored.sort(key=lambda t: (-t[0], t[1]))
     expected = sum(p for p, _ in scored)
-    k = int(min(10, max(0, round(expected))))
+    k = int(expected + 0.5)
+    # An empty list can only win in a nothing week, and is_nothing_week
+    # has already handled those: in any other week, name at least the
+    # single likeliest game rather than nobody at all.
+    if scored:
+        k = max(1, k)
+    k = max(0, min(MAX_PICKS, k))
     return [gid for _, gid in scored[:k]]
 
 
 def main():
-    in_dir = '/input' if os.path.isdir('/input') else os.environ.get('MAKEFUN_INPUT_DIR', '/input')
-    out_dir = '/output' if os.path.isdir('/output') else os.environ.get('MAKEFUN_OUTPUT_DIR', '/output')
-    os.makedirs(out_dir, exist_ok=True)
-    for name in sorted(os.listdir(in_dir)):
-        if not name.endswith('.in'):
+    with open(os.path.join(HERE, "model.json"), encoding="utf-8") as f:
+        model = json.load(f)
+    os.makedirs("/output", exist_ok=True)
+    for name in sorted(os.listdir("/input")):
+        if not name.endswith(".in"):
             continue
-        with open(os.path.join(in_dir, name), 'r', encoding='utf-8') as fh:
-            snapshot = json.load(fh)
-        picks = rank_snapshot(snapshot)
-        out_name = name[:-3] + '.out'
-        with open(os.path.join(out_dir, out_name), 'w', encoding='utf-8') as fh:
-            fh.write(json.dumps({'ranked': picks}) + '\n')
+        with open(os.path.join("/input", name), encoding="utf-8-sig") as f:
+            snap = json.load(f)
+        ranked = rank_games(snap["games"], model)
+        out_path = os.path.join("/output", name[:-3] + ".out")
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"ranked": ranked}) + "\n")
 
 
-if __name__ == '__main__':
-    sys.exit(main())
+if __name__ == "__main__":
+    main()
